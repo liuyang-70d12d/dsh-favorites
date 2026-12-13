@@ -244,29 +244,25 @@ export function createSyncManager({ ctx, store }) {
       for (const [id, iso] of Object.entries(remote.tombstones)) {
         const deletedAt = isoOrEmpty(iso)
         if (deletedAt === '') continue
-        const deletedTime = Date.parse(deletedAt)
         const local = byId.get(id)
         if (local === undefined) {
           state.tombstones[id] = laterIso(state.tombstones[id], deletedAt)
           continue
         }
-        const localTime = Date.parse(local.updatedAt) || 0
-        if (deletedTime > localTime) {
-          await store.deleteRecord(id)
-          byId.delete(id)
-          byUrl.delete(local.url)
-          state.tombstones[id] = laterIso(state.tombstones[id], deletedAt)
-        } else if (Date.parse(state.tombstones[id] ?? '') <= localTime) {
-          delete state.tombstones[id]
-        }
+        // A tombstone wins over a record with the same id: article ids are
+        // never reused, so a record carrying a deleted id can only be a stale
+        // copy (including one with a clock-skewed future timestamp).
+        await store.deleteRecord(id)
+        byId.delete(id)
+        byUrl.delete(local.url)
+        state.tombstones[id] = laterIso(state.tombstones[id], deletedAt)
       }
 
       for (const record of remote.articles) {
         const updatedAt = isoOrEmpty(record.updatedAt) || isoOrEmpty(record.savedAt)
         if (updatedAt === '') continue
         const updatedTime = Date.parse(updatedAt)
-        const tombstoneTime = Date.parse(state.tombstones[record.id] ?? '') || 0
-        if (tombstoneTime >= updatedTime) continue
+        if (state.tombstones[record.id] !== undefined) continue
 
         const existing = byId.get(record.id)
         if (existing !== undefined) {
@@ -275,7 +271,6 @@ export function createSyncManager({ ctx, store }) {
           await store.putRecord(merged)
           byId.set(merged.id, merged)
           byUrl.set(merged.url, merged)
-          if (state.tombstones[merged.id] !== undefined) delete state.tombstones[merged.id]
           continue
         }
 
@@ -297,7 +292,6 @@ export function createSyncManager({ ctx, store }) {
         await store.putRecord(merged)
         byId.set(merged.id, merged)
         byUrl.set(merged.url, merged)
-        if (state.tombstones[merged.id] !== undefined) delete state.tombstones[merged.id]
       }
 
       state.tombstones = pruneTombstones(state.tombstones)
