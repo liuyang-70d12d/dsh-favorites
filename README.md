@@ -59,4 +59,4 @@ The plugin is plain ESM and needs no build step. `index.js` is the Host half (st
 
 ## License
 
-No license has been declared for this repository yet. Add one before redistributing.
+MIT — see [LICENSE](LICENSE).
