@@ -70,6 +70,22 @@ window.__ModuleLoader__.load({
       isRecord(value) && value.ok === true && typeof value.removed === 'boolean'
     ) || isErrorEnvelope(value))
 
+    const syncStateCodec = codec('sync-state', value => (
+      isRecord(value) && value.ok === true
+        && typeof value.enabled === 'boolean'
+        && typeof value.repo === 'string'
+        && typeof value.branch === 'string'
+        && typeof value.configured === 'boolean'
+        && typeof value.syncing === 'boolean'
+        && (value.lastSyncAt === null || typeof value.lastSyncAt === 'string')
+        && typeof value.lastError === 'string'
+    ) || isErrorEnvelope(value))
+
+    const syncConfigInputCodec = codec('sync-config', value => isRecord(value)
+      && typeof value.repo === 'string'
+      && typeof value.branch === 'string'
+      && typeof value.enabled === 'boolean')
+
     function invocation(method, parameters, result) {
       return {
         id: `${PACKAGE}#${NS}/${method}`,
@@ -92,6 +108,9 @@ window.__ModuleLoader__.load({
       invocation('add', [['input', addInputCodec]], addResultCodec),
       invocation('removeArticle', [['id', idCodec]], removeResultCodec),
       invocation('updateArticle', [['id', idCodec], ['input', editInputCodec]], addResultCodec),
+      invocation('syncState', [], syncStateCodec),
+      invocation('saveSyncConfig', [['input', syncConfigInputCodec]], syncStateCodec),
+      invocation('syncNow', [], syncStateCodec),
     ]
 
     /* ------------------------------------------------------------------ */
@@ -144,6 +163,25 @@ window.__ModuleLoader__.load({
         articlesUnit: '篇',
         showing: '显示',
         localNote: '数据保存在本机',
+        sync: '同步',
+        syncTitle: 'Git 同步',
+        syncLoading: '读取同步状态…',
+        syncNotConfigured: '未配置仓库',
+        syncEnabled: '已启用',
+        syncDisabled: '未启用',
+        syncing: '同步中…',
+        syncLast: '上次同步',
+        syncError: '同步失败',
+        syncRepo: '仓库地址',
+        syncRepoPlaceholder: 'git@github.com:you/dsh-favorites-data.git',
+        syncBranch: '分支',
+        syncEnable: '启用自动同步',
+        syncHint: '请先在 Git 服务商创建私有仓库，并确保本机 git 已配置推送凭据。数据以每篇文章一个 JSON 文件提交，删除会以 tombstone 记录。',
+        syncSave: '保存',
+        syncSaveRun: '保存并同步',
+        syncNow: '立即同步',
+        syncSaved: '同步配置已保存',
+        syncDone: '同步完成',
       },
       en: {
         trigger: 'Favorites',
@@ -190,6 +228,25 @@ window.__ModuleLoader__.load({
         articlesUnit: 'items',
         showing: 'Showing',
         localNote: 'stored on this machine',
+        sync: 'Sync',
+        syncTitle: 'Git sync',
+        syncLoading: 'Reading sync status…',
+        syncNotConfigured: 'No repository configured',
+        syncEnabled: 'Enabled',
+        syncDisabled: 'Disabled',
+        syncing: 'Syncing…',
+        syncLast: 'Last sync',
+        syncError: 'Sync failed',
+        syncRepo: 'Repository URL',
+        syncRepoPlaceholder: 'git@github.com:you/dsh-favorites-data.git',
+        syncBranch: 'Branch',
+        syncEnable: 'Enable automatic sync',
+        syncHint: 'Create a private repository first and make sure this machine can push to it. Each article is one JSON file; deletions are recorded as tombstones.',
+        syncSave: 'Save',
+        syncSaveRun: 'Save and sync',
+        syncNow: 'Sync now',
+        syncSaved: 'Sync settings saved',
+        syncDone: 'Sync complete',
       },
     }
 
@@ -210,6 +267,16 @@ window.__ModuleLoader__.load({
 .fav-close{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
 .fav-close:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
 .fav-toolbar{display:flex;align-items:center;gap:8px;padding:0 20px 12px}
+.fav-sync{display:flex;flex-direction:column;gap:8px;margin:0 20px 12px;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1)}
+.fav-sync-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.fav-sync-head strong{font-size:13px;font-weight:600}
+.fav-sync-status{max-width:62%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:11px}
+.fav-sync-branch{flex:0 0 140px}
+.fav-check{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-primary);font-size:12px;cursor:pointer}
+.fav-check input{accent-color:var(--dsw-alias-brand-primary);margin:0}
+.fav-sync-hint{color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.5}
+.fav-sync-error{color:var(--dsw-alias-state-error-primary);font-size:12px;overflow-wrap:anywhere}
+.fav-sync-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .fav-search{flex:1 1 auto;min-width:0}
 .fav-input,.fav-textarea{width:100%;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);padding:7px 10px;font:inherit;font-size:13px;line-height:1.4}
 .fav-input::placeholder,.fav-textarea::placeholder{color:var(--dsw-alias-label-secondary);opacity:.75}
@@ -343,8 +410,11 @@ window.__ModuleLoader__.load({
       return payload
     }
 
-    async function refresh() {
-      if (refreshing !== null) return refreshing
+    async function refresh(force = false) {
+      if (refreshing !== null) {
+        if (!force) return refreshing
+        await refreshing.catch(() => {})
+      }
       const startedAt = dataRevision
       store.set({ loading: true, error: '' })
       refreshing = (async () => {
@@ -445,6 +515,18 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function formatDateTime(iso) {
+      try {
+        const date = new Date(iso)
+        if (Number.isNaN(date.getTime())) return String(iso)
+        return new Intl.DateTimeFormat(undefined, {
+          month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+        }).format(date)
+      } catch {
+        return String(iso)
+      }
+    }
+
     async function copyText(text) {
       if (navigator.clipboard !== undefined && typeof navigator.clipboard.writeText === 'function') {
         try {
@@ -500,6 +582,15 @@ window.__ModuleLoader__.load({
       }))
     }
 
+    function CloudIcon() {
+      return h('svg', {
+        width: 16, height: 16, viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false',
+      }, h('path', {
+        d: 'M7 18h10a4 4 0 0 0 .4-7.98A6 6 0 0 0 6 9.5 4.25 4.25 0 0 0 7 18Z',
+        fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+      }))
+    }
+
     /* ------------------------------------------------------------------ */
     /* Components                                                          */
     /* ------------------------------------------------------------------ */
@@ -534,6 +625,7 @@ window.__ModuleLoader__.load({
       const editNoteRef = React.useRef(null)
       const savingRef = React.useRef(false)
       const editSavingRef = React.useRef(false)
+      const syncBusyRef = React.useRef(false)
       const [query, setQuery] = React.useState('')
       const [adding, setAdding] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
@@ -548,6 +640,11 @@ window.__ModuleLoader__.load({
       const [editDraft, setEditDraft] = React.useState({ title: '', note: '', tags: '' })
       const [editError, setEditError] = React.useState('')
       const [editSaving, setEditSaving] = React.useState(false)
+      const [syncOpen, setSyncOpen] = React.useState(false)
+      const [syncInfo, setSyncInfo] = React.useState(null)
+      const [syncDraft, setSyncDraft] = React.useState({ repo: '', branch: 'main', enabled: false })
+      const [syncError, setSyncError] = React.useState('')
+      const [syncBusy, setSyncBusy] = React.useState(false)
 
       const showNotice = (text, kind = 'success') => setNotice({ text, kind })
 
@@ -569,6 +666,10 @@ window.__ModuleLoader__.load({
         setEditDraft({ title: '', note: '', tags: '' })
         editSavingRef.current = false
         setEditSaving(false)
+        setSyncOpen(false)
+        setSyncError('')
+        syncBusyRef.current = false
+        setSyncBusy(false)
         return undefined
       }, [state.open])
 
@@ -726,6 +827,72 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const applySyncState = payload => {
+        setSyncInfo(payload)
+        setSyncDraft({ repo: payload.repo, branch: payload.branch, enabled: payload.enabled })
+      }
+
+      const loadSync = async () => {
+        try {
+          applySyncState(await callRemote('syncState'))
+          setSyncError('')
+        } catch (error) {
+          setSyncError(messageOf(error))
+        }
+      }
+
+      const toggleSync = () => {
+        const next = !syncOpen
+        setSyncOpen(next)
+        if (next) void loadSync()
+      }
+
+      const persistSync = async runNow => {
+        if (syncBusyRef.current) return
+        syncBusyRef.current = true
+        setSyncBusy(true)
+        setSyncError('')
+        try {
+          let payload = await callRemote('saveSyncConfig', {
+            repo: syncDraft.repo.trim(),
+            branch: syncDraft.branch.trim() === '' ? 'main' : syncDraft.branch.trim(),
+            enabled: syncDraft.enabled,
+          })
+          applySyncState(payload)
+          if (runNow && payload.configured) {
+            payload = await callRemote('syncNow')
+            applySyncState(payload)
+            dataRevision += 1
+            await refresh(true)
+          }
+          showNotice(translate('syncSaved'))
+        } catch (error) {
+          setSyncError(messageOf(error))
+        } finally {
+          syncBusyRef.current = false
+          setSyncBusy(false)
+        }
+      }
+
+      const runSyncNow = async () => {
+        if (syncBusyRef.current) return
+        syncBusyRef.current = true
+        setSyncBusy(true)
+        setSyncError('')
+        try {
+          const payload = await callRemote('syncNow')
+          applySyncState(payload)
+          dataRevision += 1
+          await refresh(true)
+          showNotice(translate('syncDone'))
+        } catch (error) {
+          setSyncError(messageOf(error))
+        } finally {
+          syncBusyRef.current = false
+          setSyncBusy(false)
+        }
+      }
+
       const startEditing = item => {
         setAdding(false)
         setFormError('')
@@ -759,11 +926,31 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const syncStatusText = syncInfo === null
+        ? translate('syncLoading')
+        : !syncInfo.configured
+          ? translate('syncNotConfigured')
+          : syncInfo.syncing
+            ? translate('syncing')
+            : syncInfo.lastError !== ''
+              ? `${translate('syncError')}: ${syncInfo.lastError}`
+              : syncInfo.lastSyncAt !== null
+                ? `${translate('syncLast')} ${formatDateTime(syncInfo.lastSyncAt)}`
+                : syncInfo.enabled ? translate('syncEnabled') : translate('syncDisabled')
+
       const header = h('div', { className: 'fav-head' },
         h('div', { className: 'fav-title' },
           h('strong', { id: 'favorites-title' }, translate('title')),
           state.loaded ? h('span', { className: 'fav-count' }, countText(state.total)) : null),
         h('div', { className: 'fav-head-actions' },
+          h('button', {
+            type: 'button',
+            className: 'fav-close',
+            title: translate('sync'),
+            'aria-label': translate('sync'),
+            'aria-pressed': syncOpen,
+            onClick: toggleSync,
+          }, CloudIcon()),
           h('button', {
             type: 'button',
             className: 'fav-close',
@@ -792,6 +979,52 @@ window.__ModuleLoader__.load({
           onClick: adding ? cancelAdding : startAdding,
           'aria-expanded': adding,
         }, adding ? translate('cancel') : translate('add')))
+
+      const syncSection = syncOpen ? h('div', { className: 'fav-sync' },
+        h('div', { className: 'fav-sync-head' },
+          h('strong', null, translate('syncTitle')),
+          h('span', { className: 'fav-sync-status' }, syncStatusText)),
+        h('div', { className: 'fav-form-row' },
+          h('label', { className: 'fav-field' },
+            h('span', { className: 'fav-field-label' }, translate('syncRepo')),
+            h('input', {
+              className: 'fav-input',
+              type: 'text',
+              value: syncDraft.repo,
+              placeholder: translate('syncRepoPlaceholder'),
+              onChange: event => setSyncDraft({ ...syncDraft, repo: event.target.value }),
+            })),
+          h('label', { className: 'fav-field fav-sync-branch' },
+            h('span', { className: 'fav-field-label' }, translate('syncBranch')),
+            h('input', {
+              className: 'fav-input',
+              type: 'text',
+              value: syncDraft.branch,
+              onChange: event => setSyncDraft({ ...syncDraft, branch: event.target.value }),
+            }))),
+        h('label', { className: 'fav-check' },
+          h('input', {
+            type: 'checkbox',
+            checked: syncDraft.enabled,
+            onChange: event => setSyncDraft({ ...syncDraft, enabled: event.target.checked }),
+          }),
+          translate('syncEnable')),
+        h('div', { className: 'fav-sync-hint' }, translate('syncHint')),
+        syncError === '' ? null : h('div', { className: 'fav-sync-error', role: 'alert' }, syncError),
+        h('div', { className: 'fav-sync-actions' },
+          h('button', {
+            type: 'button', className: 'fav-btn fav-secondary', disabled: syncBusy,
+            onClick: () => void persistSync(false),
+          }, translate('syncSave')),
+          h('button', {
+            type: 'button', className: 'fav-btn fav-primary', disabled: syncBusy,
+            onClick: () => void persistSync(true),
+          }, syncBusy ? translate('syncing') : translate('syncSaveRun')),
+          h('button', {
+            type: 'button', className: 'fav-btn fav-secondary',
+            disabled: syncBusy || syncInfo?.configured !== true,
+            onClick: () => void runSyncNow(),
+          }, translate('syncNow')))) : null
 
       const form = adding ? h('form', { className: 'fav-form', onSubmit: submit, noValidate: true },
         h('label', { className: 'fav-field' },
@@ -960,7 +1193,7 @@ window.__ModuleLoader__.load({
         role: 'dialog',
         'aria-modal': 'true',
         'aria-labelledby': 'favorites-title',
-      }, header, toolbar, form, error, noticeRow, list,
+      }, header, toolbar, syncSection, form, error, noticeRow, list,
       h('div', { className: 'fav-foot' },
         h('span', null, state.loading && state.loaded
           ? translate('refreshing')

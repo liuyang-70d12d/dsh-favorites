@@ -15,6 +15,8 @@
  * installation's own modules.
  */
 
+import { createSyncManager } from './sync.js'
+
 export const name = 'favorites'
 
 const PACKAGE = '@local/favorites'
@@ -252,7 +254,7 @@ function createStore(ctx) {
   /** @returns {Promise<any>} */
   const articles = async () => (await ensure()).table(TABLE)
 
-  return {
+  const store = {
     /**
      * List saved articles, newest first.
      * @returns {Promise<{ items: any[], total: number }>}
@@ -263,6 +265,40 @@ function createStore(ctx) {
       for (const [, record] of table.entries()) items.push(record)
       items.sort((left, right) => String(right.savedAt).localeCompare(String(left.savedAt)))
       return { items: items.slice(0, LIST_LIMIT), total: items.length }
+    },
+
+    /**
+     * Every stored record, for sync export (no display cap).
+     * @returns {Promise<any[]>}
+     */
+    async all() {
+      const table = await articles()
+      const items = []
+      for (const [, record] of table.entries()) items.push(record)
+      return items
+    },
+
+    /**
+     * Write one already-validated record, bypassing local-change hooks.
+     * Used when importing records from the sync repository.
+     * @param {any} record
+     * @returns {Promise<void>}
+     */
+    async putRecord(record) {
+      const parsed = articleSchema.parse(record)
+      const table = await articles()
+      await table.put(parsed.id, parsed)
+    },
+
+    /**
+     * Remove one record without recording a local tombstone.
+     * Used when a sync tombstone says another device deleted it.
+     * @param {string} id
+     * @returns {Promise<boolean>}
+     */
+    async deleteRecord(id) {
+      const table = await articles()
+      return table.delete(id)
     },
 
     /**
@@ -305,6 +341,7 @@ function createStore(ctx) {
         if (!changed) return { item: record, updated: true, changed: false }
         next.updatedAt = now
         await table.put(id, next)
+        store.onLocalChange?.()
         return { item: next, updated: true, changed: true }
       }
 
@@ -318,6 +355,7 @@ function createStore(ctx) {
         updatedAt: now,
       }
       await table.put(item.id, item)
+      store.onLocalChange?.()
       return { item, updated: false, changed: true }
     },
 
@@ -330,6 +368,7 @@ function createStore(ctx) {
       const key = requireText(id, 'id', 128)
       const table = await articles()
       const removed = await table.delete(key)
+      if (removed) store.onLocalDelete?.(key)
       return { removed }
     },
 
@@ -363,9 +402,11 @@ function createStore(ctx) {
       if (!changed) return { item: record, updated: true, changed: false }
       next.updatedAt = new Date().toISOString()
       await table.put(key, next)
+      store.onLocalChange?.()
       return { item: next, updated: true, changed: true }
     },
   }
+  return store
 }
 
 /**
@@ -392,11 +433,31 @@ function describeItem(item, index) {
 }
 
 /**
+ * Human-readable sync status for the agent tool.
+ * @param {any} state
+ * @param {'status' | 'configure' | 'now'} action
+ */
+function describeSync(state, action) {
+  const lines = []
+  if (state.configured) {
+    lines.push(`Git 同步${state.enabled ? '已启用' : '未启用'}：${state.repo}（分支 ${state.branch}）`)
+  } else {
+    lines.push('Git 同步尚未配置仓库地址。')
+  }
+  if (state.lastSyncAt) lines.push(`上次同步：${state.lastSyncAt}`)
+  if (state.lastError) lines.push(`最近错误：${state.lastError}`)
+  if (action === 'configure') lines.push('配置已保存。')
+  if (action === 'now' && state.lastError === '') lines.push('同步完成。')
+  return lines.join('\n')
+}
+
+/**
  * Register the model-facing tools. They share the same store as the panel.
  * @param {any} ctx
  * @param {ReturnType<typeof createStore>} store
+ * @param {ReturnType<typeof createSyncManager>} sync
  */
-function registerTools(ctx, store) {
+function registerTools(ctx, store, sync) {
   ctx.inject(['tools'], (toolsCtx) => {
     toolsCtx.tools.register({
       name: 'favorite_add',
@@ -581,6 +642,56 @@ function registerTools(ctx, store) {
         }
       },
     })
+
+    toolsCtx.tools.register({
+      name: 'favorite_sync',
+      description: '查看、配置或立即执行收藏夹的 Git 同步。用户问“收藏夹同步了吗”“帮我开启收藏夹同步”“现在同步一下收藏夹”时使用。同步需要一个用户事先创建好的私有 Git 仓库；本机 git 需已配置好推送凭据。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'configure', 'now'],
+            description: 'status 查看状态（默认），configure 保存仓库配置，now 立即同步。',
+          },
+          repo: { type: 'string', description: 'Git 仓库地址（HTTPS 或 SSH），configure 时使用。' },
+          branch: { type: 'string', description: '分支名，默认 main，configure 时使用。' },
+          enabled: { type: 'boolean', description: '是否启用自动同步，configure 时使用。' },
+        },
+      },
+      output: {
+        schema: {},
+        render(_args, value) {
+          if (value !== null && typeof value === 'object' && value.ok === true) {
+            return [{ type: 'text', text: value.text }]
+          }
+          return [{ type: 'text', text: `同步失败：${value?.message ?? '未知错误'}` }]
+        },
+      },
+      async execute(args) {
+        const input = isRecord(args) ? args : {}
+        const action = input.action === 'configure' || input.action === 'now' ? input.action : 'status'
+        try {
+          if (action === 'configure') {
+            const current = sync.status()
+            await sync.saveConfig({
+              enabled: typeof input.enabled === 'boolean' ? input.enabled : current.enabled,
+              repo: typeof input.repo === 'string' ? input.repo : current.repo,
+              branch: typeof input.branch === 'string' ? input.branch : current.branch,
+              intervalMinutes: current.intervalMinutes,
+            })
+          }
+          if (action === 'now') await sync.syncNow()
+          return { ok: true, text: describeSync(sync.status(), action) }
+        } catch (error) {
+          return {
+            ok: false,
+            code: 'favorites/sync-error',
+            message: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+    })
   })
 }
 
@@ -646,6 +757,22 @@ const removeResultCodec = codec('remove-result', value => (
   isRecord(value) && value.ok === true && typeof value.removed === 'boolean'
 ) || isErrorEnvelope(value))
 
+const syncStateCodec = codec('sync-state', value => (
+  isRecord(value) && value.ok === true
+    && typeof value.enabled === 'boolean'
+    && typeof value.repo === 'string'
+    && typeof value.branch === 'string'
+    && typeof value.configured === 'boolean'
+    && typeof value.syncing === 'boolean'
+    && (value.lastSyncAt === null || typeof value.lastSyncAt === 'string')
+    && typeof value.lastError === 'string'
+) || isErrorEnvelope(value))
+
+const syncConfigInputCodec = codec('sync-config', value => isRecord(value)
+  && typeof value.repo === 'string'
+  && typeof value.branch === 'string'
+  && typeof value.enabled === 'boolean')
+
 /** @param {string} method @param {Array<[string, ReturnType<typeof codec>]>} parameters @param {ReturnType<typeof codec>} result */
 function invocation(method, parameters, result) {
   return {
@@ -669,6 +796,9 @@ const INVOCATIONS = [
   invocation('add', [['input', addInputCodec]], addResultCodec),
   invocation('removeArticle', [['id', idCodec]], removeResultCodec),
   invocation('updateArticle', [['id', idCodec], ['input', editInputCodec]], addResultCodec),
+  invocation('syncState', [], syncStateCodec),
+  invocation('saveSyncConfig', [['input', syncConfigInputCodec]], syncStateCodec),
+  invocation('syncNow', [], syncStateCodec),
 ]
 
 /**
@@ -679,8 +809,9 @@ const INVOCATIONS = [
  * object satisfies both without importing Typert's own package.
  * @param {any} ctx
  * @param {ReturnType<typeof createStore>} store
+ * @param {ReturnType<typeof createSyncManager>} sync
  */
-function registerRemote(ctx, store) {
+function registerRemote(ctx, store, sync) {
   ctx.inject(['typert'], (bridge) => {
     bridge.typert.register({
       package: PACKAGE,
@@ -704,6 +835,24 @@ function registerRemote(ctx, store) {
       updateArticle(id, input) {
         return attempt(() => store.update(id, input))
       },
+
+      syncState() {
+        return { ok: true, ...sync.status() }
+      },
+
+      async saveSyncConfig(input) {
+        return attempt(async () => {
+          await sync.saveConfig(input)
+          return sync.status()
+        })
+      },
+
+      async syncNow() {
+        return attempt(async () => {
+          await sync.syncNow()
+          return sync.status()
+        })
+      },
     }
     Object.defineProperty(service, 'typertRemote', {
       value: Object.freeze({ service, serviceKey: NAMESPACE, namespace: NAMESPACE }),
@@ -717,8 +866,11 @@ function registerRemote(ctx, store) {
  * Activate the Host half.
  * @param {any} ctx
  */
-export function apply(ctx) {
+export async function apply(ctx) {
   const store = createStore(ctx)
-  registerTools(ctx, store)
-  registerRemote(ctx, store)
+  const sync = createSyncManager({ ctx, store })
+  await sync.start()
+  ctx.effect(() => () => sync.stop(), 'favorites: git sync timers')
+  registerTools(ctx, store, sync)
+  registerRemote(ctx, store, sync)
 }

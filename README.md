@@ -5,7 +5,8 @@ A personal reading list for [DeepSeek Harness](https://github.com/deepseek-ai/de
 - A bookmark button beside the composer opens the **收藏夹 / Favorites** panel.
 - Add an article with its link, title, note, and tags; edit any saved article later to add notes or change its tags.
 - Search, copy the link, open the original, or delete an entry.
-- Ask the assistant to save or edit articles with the `favorite_add`, `favorite_list`, `favorite_update`, and `favorite_remove` tools.
+- Optionally sync the collection across machines through a private Git repository.
+- Ask the assistant to save, edit, or sync articles with the `favorite_add`, `favorite_list`, `favorite_update`, `favorite_remove`, and `favorite_sync` tools.
 - Data is stored locally in the profile's storage domain; disabling the plugin keeps the saved articles.
 
 ## Install
@@ -41,10 +42,36 @@ The bundle package is `@local/favorites`; it inserts one row with id `favorites`
 | `favorite_list` | List or search saved articles. |
 | `favorite_update` | Edit the title, note, or tags of a saved article by id or URL. |
 | `favorite_remove` | Delete a saved article by id or URL. |
+| `favorite_sync` | Inspect, configure, or run Git sync (`status` / `configure` / `now`). |
 
 ## Where the data lives
 
 One JSON record per article under the profile's storage domain (`<profile storage root>/favorites/articles/`). Saving, editing, and deleting are durable and survive plugin reloads.
+
+## Git sync
+
+Sync across machines through a private Git repository you own. The plugin keeps the live data local and mirrors it into a clone of that repository.
+
+1. Create a **private** empty repository, for example `dsh-favorites-data`.
+2. Make sure this machine can push to it (`git clone` / `git push` works, with a credential helper or SSH key).
+3. Open the Favorites panel, click the cloud icon, enter the repository URL and branch, tick **启用自动同步**, then **保存并同步**. You can also ask the assistant: “开启收藏夹 Git 同步，仓库是 git@github.com:you/dsh-favorites-data.git”.
+
+### What the repository contains
+
+```text
+articles/<id>.json     one article per file
+tombstones.json        { "tombstones": { "<id>": "<deletedAt>" } }
+```
+
+Each sync fetches the branch, merges it into the live data, exports the merged state, commits, and pushes. Merging is per article by `updatedAt` (newer wins). Deletions are written as tombstones so another device cannot resurrect a deleted article. Tombstones older than 365 days are pruned.
+
+### Notes and limits
+
+- Automatic sync runs three seconds after plugin activation, every `intervalMinutes` (default 10), and about four seconds after a local change.
+- The plugin uses the system `git` and its credential helper. Do not put a token in the repository URL unless you accept that it is stored in `~/.dsh/favorites-sync.json`.
+- Concurrent edits of the **same** article on two offline machines resolve to the newer `updatedAt`; the older note/tag change is lost.
+- The plugin resets its working clone to the remote branch on every sync and manages every file under `articles/` and `tombstones.json`. Do not keep unrelated files in that repository.
+- Sync state lives in `~/.dsh/favorites-sync.json` and `~/.dsh/favorites-sync-state.json`; the clone is `~/.dsh/favorites-git`.
 
 ## Limitations
 
