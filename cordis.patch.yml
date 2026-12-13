@@ -1,0 +1,3 @@
+- insert:
+    - id: favorites
+      name: '@local/favorites'

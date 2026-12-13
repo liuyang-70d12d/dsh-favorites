@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Favorites",
+    "description": "Keep the good articles you find in one local reading list. Click the bookmark button left of the composer to open the panel and save a link, title, note, and tags by hand, or ask the assistant to save an article with the favorite_add tool. Saved articles can be edited at any time to add notes, thoughts, or change tags; search them, copy their links, open the original, or delete them. Data stays on this machine and survives disabling the plugin."
+  }
+}
